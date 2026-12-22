@@ -81,47 +81,70 @@ jobs:
               return;
             }
 
-            const title = pr.title;
-
-            // Grouped updates (e.g. "bump the patch-updates group with 3 updates").
-            // Dependabot only creates patch groups per our dependabot.yml config,
-            // so treat all grouped PRs as patch.
-            if (/\bgroup\b.+\bupdate/i.test(title)) {
-              core.info('Grouped update PR – classifying as patch');
-              core.setOutput('bump', 'patch');
+            // The merge must cover exactly what CI tested, and nothing a human
+            // (or another bot) pushed on top of Dependabot's commit.
+            const testedSha = context.payload.workflow_run.head_sha;
+            if (pr.head.sha !== testedSha) {
+              core.info(`PR head ${pr.head.sha} is newer than tested ${testedSha} – skipping`);
+              core.setOutput('skip', 'true');
               return;
             }
+            const { data: commits } = await github.rest.pulls.listCommits({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              pull_number: pr.number,
+            });
+            if (commits.length !== 1 || commits[0].author?.login !== 'dependabot[bot]') {
+              core.info('PR has commits not made by Dependabot – skipping');
+              core.setOutput('skip', 'true');
+              return;
+            }
+            core.setOutput('head_sha', testedSha);
 
-            // Standard three-part semver: "from X.Y.Z to A.B.C"
-            // Handles prefixes like ^ ~ >= in the version strings.
-            const m = title.match(
-              /from\s+[\^~>=<\s]*(\d+)\.(\d+)\.(\d+)[^\s]*\s+to\s+[\^~>=<\s]*(\d+)\.(\d+)\.(\d+)/i
+            // BEGIN classify
+            // Classify from the commit message, which lists every dependency in
+            // the PR. The title does not: "bump the npm_and_yarn group with 12
+            // updates" can contain a major bump. The largest bump wins, and
+            // anything that can't be read with certainty becomes 'unknown',
+            // which is never merged.
+            function classify(message, title, conservative) {
+              const RANK = { patch: 1, minor: 2, major: 3 };
+              const declared = (message.match(/^- dependency-name:/gm) || []).length;
+              let pairs = [...message.matchAll(/^Updates `[^`]+` from (\S+) to (\S+)\s*$/gm)]
+                .map((m) => [m[1], m[2]]);
+              if (pairs.length === 0) {
+                const single =
+                  message.match(/^Bumps .* from (\S+) to (\S+)\s*$/m) ||
+                  title.match(/\bfrom (\S+) to (\S+)/);
+                if (single) pairs = [[single[1], single[2]]];
+              }
+              if (pairs.length === 0 || pairs.length < declared) return 'unknown';
+
+              let worst = 'patch';
+              for (const pair of pairs) {
+                const [from, to] = pair.map((v) =>
+                  v.replace(/\.$/, '').match(/^[\^~>=<v]*(\d+)\.(\d+)\.(\d+)$/));
+                if (!from || !to) return 'unknown';
+                const [a, b, c] = from.slice(1).map(Number);
+                const [x, y, z] = to.slice(1).map(Number);
+                let bump;
+                if (x > a) bump = 'major';
+                else if (x === a && y > b) bump = conservative && a === 0 ? 'major' : 'minor';
+                else if (x === a && y === b && z > c) bump = 'patch';
+                else return 'unknown';
+                if (RANK[bump] > RANK[worst]) worst = bump;
+              }
+              return worst;
+            }
+            // END classify
+
+            const bump = classify(
+              commits[0].commit.message,
+              pr.title,
+              process.env.CONSERVATIVE_ZERO_X === 'true',
             );
-            if (!m) {
-              core.info(`Could not parse semver from title: "${title}" – skipping`);
-              core.setOutput('bump', 'unknown');
-              return;
-            }
-
-            const [oldMaj, oldMin, oldPatch] = [+m[1], +m[2], +m[3]];
-            const [newMaj, newMin, newPatch] = [+m[4], +m[5], +m[6]];
-
-            let bump;
-            if (newMaj > oldMaj) {
-              bump = 'major';
-            } else if (newMin > oldMin) {
-              // When conservative_zero_x_minors is true, treat 0.X→0.Y as major
-              // because semver spec allows breaking changes before 1.0.
-              const conservative = process.env.CONSERVATIVE_ZERO_X === 'true';
-              bump = (conservative && oldMaj === 0) ? 'major' : 'minor';
-            } else if (newPatch > oldPatch) {
-              bump = 'patch';
-            } else {
-              bump = 'none';
-            }
-
             core.setOutput('bump', bump);
-            core.info(`${oldMaj}.${oldMin}.${oldPatch} → ${newMaj}.${newMin}.${newPatch} = ${bump}`);
+            core.info(`Classified as ${bump}`);
 
       # ── Step 2: merge patch and minor updates automatically ───────────────
       - name: Squash-merge patch and minor updates
@@ -131,6 +154,7 @@ jobs:
            steps.classify.outputs.bump == 'minor')
         run: |
           gh pr merge --squash --delete-branch "${{ steps.classify.outputs.pr_number }}" \
+            --match-head-commit "${{ steps.classify.outputs.head_sha }}" \
             --repo "${{ github.repository }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
